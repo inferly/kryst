@@ -68,11 +68,17 @@ impl Strength {
                 next[j] += 1;
             }
         }
+        // Sort each row, then drop duplicates with one compaction pass over
+        // the whole array: O(nnz log(row length)) in total. Removing them row
+        // by row with `drain`, and shifting every later row pointer, costs
+        // O(n) per row, so O(n^2) for the graph.
+        let mut write = 0usize;
+        let mut rs = 0usize;
         for i in 0..n {
-            let rs = row_ptr[i];
+            // `row_ptr[i + 1]` still holds the end of row i before compaction.
             let re = row_ptr[i + 1];
             col_idx[rs..re].sort_unstable();
-            let mut write = rs;
+            row_ptr[i] = write;
             let mut last = None;
             for idx in rs..re {
                 let v = col_idx[idx];
@@ -82,16 +88,105 @@ impl Strength {
                     last = Some(v);
                 }
             }
-            let len = write - rs;
-            col_idx.drain(write..re);
-            let delta = (re - rs) - len;
-            if delta > 0 {
-                for r in (i + 1)..=n {
-                    row_ptr[r] -= delta;
-                }
+            rs = re;
+        }
+        row_ptr[n] = write;
+        col_idx.truncate(write);
+        Strength { row_ptr, col_idx }
+    }
+}
+
+#[cfg(test)]
+mod symmetrize_tests {
+    use super::Strength;
+
+    /// The undirected graph of `s`, built from sorted sets: the definition
+    /// `symmetrize` must match.
+    fn reference(s: &Strength) -> Strength {
+        let n = s.row_ptr.len() - 1;
+        let mut rows = vec![std::collections::BTreeSet::new(); n];
+        for i in 0..n {
+            for &j in &s.col_idx[s.row_ptr[i]..s.row_ptr[i + 1]] {
+                rows[i].insert(j);
+                rows[j].insert(i);
             }
         }
+        let mut row_ptr = vec![0];
+        let mut col_idx = Vec::new();
+        for row in rows {
+            col_idx.extend(row);
+            row_ptr.push(col_idx.len());
+        }
         Strength { row_ptr, col_idx }
+    }
+
+    /// A directed graph on `n` nodes from a fixed linear congruential
+    /// sequence: up to `max_deg` targets per row, duplicates allowed.
+    fn pseudo_random(n: usize, max_deg: usize, seed: u64) -> Strength {
+        let mut state = seed;
+        let mut next = move || {
+            state = state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (state >> 33) as usize
+        };
+        let mut row_ptr = vec![0];
+        let mut col_idx = Vec::new();
+        for _ in 0..n {
+            for _ in 0..next() % (max_deg + 1) {
+                col_idx.push(next() % n);
+            }
+            row_ptr.push(col_idx.len());
+        }
+        Strength { row_ptr, col_idx }
+    }
+
+    fn assert_same(s: &Strength) {
+        let got = s.symmetrize();
+        let want = reference(s);
+        assert_eq!(got.row_ptr, want.row_ptr);
+        assert_eq!(got.col_idx, want.col_idx);
+    }
+
+    #[test]
+    fn matches_the_definition_on_small_graphs() {
+        // One-way edges, both-way edges (duplicates after mirroring), a
+        // self loop, an empty row, and a repeated target.
+        assert_same(&Strength {
+            row_ptr: vec![0, 2, 3, 3, 6],
+            col_idx: vec![1, 3, 0, 3, 2, 2],
+        });
+        // No edges at all, and no rows.
+        assert_same(&Strength {
+            row_ptr: vec![0, 0, 0],
+            col_idx: vec![],
+        });
+        assert_same(&Strength {
+            row_ptr: vec![0],
+            col_idx: vec![],
+        });
+    }
+
+    #[test]
+    fn matches_the_definition_on_pseudo_random_graphs() {
+        for (n, max_deg, seed) in [(1, 3, 1), (7, 2, 2), (50, 6, 3), (300, 9, 4)] {
+            assert_same(&pseudo_random(n, max_deg, seed));
+        }
+    }
+
+    #[test]
+    fn rows_are_sorted_without_duplicates_and_mirrored() {
+        let s = pseudo_random(200, 8, 5).symmetrize();
+        let n = s.row_ptr.len() - 1;
+        assert_eq!(s.row_ptr[n], s.col_idx.len());
+        for i in 0..n {
+            let row = &s.col_idx[s.row_ptr[i]..s.row_ptr[i + 1]];
+            assert!(row.windows(2).all(|w| w[0] < w[1]));
+            for &j in row {
+                let other = &s.col_idx[s.row_ptr[j]..s.row_ptr[j + 1]];
+                assert!(other.binary_search(&i).is_ok());
+            }
+        }
     }
 }
 
