@@ -627,6 +627,8 @@ pub fn classical_values_only<T: KrystScalar<Real = f64>>(
             params.variant,
             ClassicalVariant::Standard | ClassicalVariant::HE
         ) {
+            // Connections lumped into the diagonal: see the denominator.
+            let mut lumped = T::zero();
             for &j in &s_sym.col_idx[rs..re] {
                 if cf.is_c[j] {
                     continue;
@@ -639,6 +641,11 @@ pub fn classical_values_only<T: KrystScalar<Real = f64>>(
                     continue;
                 }
                 neighbor_distribution_over_C_of(j, a, s_sym, cf, &mut buf_cols, &mut buf_wts);
+                if buf_cols.is_empty() {
+                    // No coarse point takes this connection: it is lumped
+                    // into the diagonal, like a weak one.
+                    lumped = lumped + aij;
+                }
                 let scale = if matches!(params.variant, ClassicalVariant::HE) {
                     let mut rowsum = 0.0;
                     let mut ajj = 0.0;
@@ -663,18 +670,43 @@ pub fn classical_values_only<T: KrystScalar<Real = f64>>(
                 }
             }
 
-            // denominator
-            let mut sum_neg_strong = 0.0;
-            for &j in &s_sym.col_idx[rs..re] {
-                if let Some(aij) = csr_get(a, i, j)
-                    && aij.real() < 0.0
-                {
-                    sum_neg_strong += -aij.real();
+            // Denominator.
+            //
+            // When every contribution has the same sign (an M-matrix row),
+            // the weights are scaled to sum to one, so that interpolation
+            // preserves constants, which the row-sum filter of the coarse
+            // operators assumes.
+            //
+            // Otherwise it is the denominator of classical interpolation: the
+            // diagonal plus the connections that no coarse point takes, which
+            // are the weak ones (not in the strength graph) and the strong F
+            // neighbours without a coarse neighbour. For a row whose entries
+            // sum to zero the two agree.
+            //
+            // The diagonal minus the strong connections, used before, is the
+            // sum of the weak connections for such a row: weights that sum to
+            // 5 on a Dirichlet boundary row of a 7-point Laplacian, to 1/eps
+            // on an anisotropic one, and a division by a small number on
+            // coarse levels. Coarse operators then grow by orders of
+            // magnitude per level.
+            let strong = &s_sym.col_idx[rs..re];
+            for pa in rp[i]..rp[i + 1] {
+                let j = cj[pa];
+                if j != i && strong.binary_search(&j).is_err() {
+                    lumped = lumped + vv[pa];
                 }
             }
+            let mut sum = T::zero();
+            let mut sum_abs = 0.0;
+            for v in &contrib_vals {
+                sum = sum + *v;
+                sum_abs += v.abs();
+            }
             let di = csr_get(a, i, i).unwrap_or_else(T::one);
-            let di_eff = di - T::from_real(sum_neg_strong);
-            let denom = if di_eff.abs() >= 1e-14 * di.abs().max(1.0) {
+            let di_eff = di + lumped;
+            let denom = if sum_abs > 0.0 && sum.abs() >= (1.0 - 1e-12) * sum_abs {
+                sum
+            } else if di_eff.abs() >= 1e-14 * di.abs().max(1.0) {
                 di_eff
             } else {
                 di
@@ -1963,7 +1995,9 @@ mod tests {
         .unwrap();
 
         assert_eq!(vals[0], S::one());
-        assert!((vals[1] - S::from_parts(-0.5, -3.5)).abs() < 1e-12);
+        // Contributions (1 - i) and (2 - 3i) differ in phase: classical
+        // denominator, the diagonal 4 + i (no weak connection).
+        assert!((vals[1] - S::from_parts(8.0 / 17.0, -19.0 / 17.0)).abs() < 1e-12);
         assert!((vals[2] - S::one()).abs() < 1e-12);
     }
 
@@ -2257,5 +2291,101 @@ mod tests {
         .unwrap();
 
         assert_complex_values_match_real(&complex_vals, &real_vals);
+    }
+
+    /// Weights of row `row` of a standard interpolation on `a`, with the
+    /// strength graph `strength` and the coarse points `is_c`.
+    #[cfg(not(feature = "complex"))]
+    fn standard_weights(
+        a: &CsrMatrix<f64>,
+        strength: &Strength,
+        is_c: &[bool],
+        row: usize,
+    ) -> Vec<(usize, f64)> {
+        let (p, cf) = classical_pattern(a, strength, is_c, false);
+        let params = ClassicalParams {
+            variant: ClassicalVariant::Standard,
+            extended: false,
+            drop_abs: 0.0,
+            trunc_rel: 0.0,
+            cap_row: 0,
+            keep_at_least_one: true,
+        };
+        let mut vals = vec![0.0; p.col_idx.len()];
+        classical_values_only(a, strength, &cf, &params, &p.row_ptr, &p.col_idx, &mut vals)
+            .unwrap();
+        (p.row_ptr[row]..p.row_ptr[row + 1])
+            .map(|k| (p.col_idx[k], vals[k]))
+            .collect()
+    }
+
+    #[cfg(not(feature = "complex"))]
+    #[test]
+    fn standard_weights_sum_to_one_on_a_dirichlet_row() {
+        // 1D Laplacian on 3 points, C F C, then F C: rows [2 -1], [-1 2 -1].
+        let a = CsrMatrix::from_csr(
+            3,
+            3,
+            vec![0, 2, 5, 7],
+            vec![0, 1, 0, 1, 2, 1, 2],
+            vec![2.0, -1.0, -1.0, 2.0, -1.0, -1.0, 2.0],
+        );
+        let strength = Strength {
+            row_ptr: vec![0, 1, 3, 4],
+            col_idx: vec![1, 0, 2, 1],
+        };
+        let interior = standard_weights(&a, &strength, &[true, false, true], 1);
+        assert_eq!(interior, vec![(0, 0.5), (1, 0.5)]);
+        // Row 0 has one neighbour and a row sum of 1: its weight is 1.
+        let boundary = standard_weights(&a, &strength, &[false, true, false], 0);
+        assert_eq!(boundary, vec![(0, 1.0)]);
+    }
+
+    #[cfg(not(feature = "complex"))]
+    #[test]
+    fn standard_weights_ignore_weak_connections_in_the_scale() {
+        // Row 1 of an anisotropic stencil: strong -1 to the coarse points 0
+        // and 2, weak -0.01 to the points 3 and 4, diagonal 2.02.
+        let a = CsrMatrix::from_csr(
+            5,
+            5,
+            vec![0, 2, 7, 9, 11, 13],
+            vec![0, 1, 0, 1, 2, 3, 4, 1, 2, 1, 3, 1, 4],
+            vec![
+                2.02, -1.0, -1.0, 2.02, -1.0, -0.01, -0.01, -1.0, 2.02, -0.01, 2.02, -0.01, 2.02,
+            ],
+        );
+        let strength = Strength {
+            row_ptr: vec![0, 1, 3, 4, 4, 4],
+            col_idx: vec![1, 0, 2, 1],
+        };
+        let w = standard_weights(&a, &strength, &[true, false, true, false, false], 1);
+        assert_eq!(w.len(), 2);
+        for (_, value) in w {
+            // The diagonal minus the strong connections gave 1 / 0.02 = 50.
+            assert!((value - 0.5).abs() < 1e-12, "weight {value}");
+        }
+    }
+
+    #[cfg(not(feature = "complex"))]
+    #[test]
+    fn standard_weights_of_mixed_signs_use_the_classical_denominator() {
+        // Row 1: diagonal 4, strong -2 to coarse 0 and +1 to coarse 2, weak
+        // -1 to point 3. Denominator 4 - 1 = 3.
+        let a = CsrMatrix::from_csr(
+            4,
+            4,
+            vec![0, 2, 6, 8, 10],
+            vec![0, 1, 0, 1, 2, 3, 1, 2, 1, 3],
+            vec![4.0, -2.0, -2.0, 4.0, 1.0, -1.0, 1.0, 4.0, -1.0, 4.0],
+        );
+        let strength = Strength {
+            row_ptr: vec![0, 1, 3, 4, 4],
+            col_idx: vec![1, 0, 2, 1],
+        };
+        let w = standard_weights(&a, &strength, &[true, false, true, false], 1);
+        assert_eq!(w.len(), 2);
+        assert!((w[0].1 - 2.0 / 3.0).abs() < 1e-12);
+        assert!((w[1].1 + 1.0 / 3.0).abs() < 1e-12);
     }
 }
